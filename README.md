@@ -101,6 +101,15 @@ list:
 Each action has the following parameters:
 - `max`: Maximum number of items to process at once
 - `conditions`: Processing conditions (no processing if empty array)
+- `then_done` (`open` only): Mark the notifications opened in the browser as done
+
+By default, an item that matches `open` is not processed by `done`, `unsubscribe` or `read`.
+
+The profile also accepts the following top-level option:
+
+- `include_read` (default `false`): Also process notifications that are already read but not done. When `false`, only unread notifications are processed. With `include_read: true`, a read notification that matches `open` is opened again on every run until it is done; add `unread` to the `open` conditions to open only new activity. `read` skips notifications that are already read.
+
+Notifications are fetched once per run, then pull requests and issues are fetched with batched GraphQL queries. The `max` limits are applied in notification order (most recently updated first), so the same notifications are chosen on every run.
 
 ## Available Fields
 
@@ -138,6 +147,25 @@ gh-triage retrieves the following information for each notification, which can b
 | `in_progress` | `bool` | Whether status checks or checks are in progress | N/A | N/A |
 | `answered` | `bool` | N/A | N/A | Whether the Discussion has been answered |
 | `unread` | `bool` | Whether the PR is not marked as read | Whether the Issue is not marked as read | Whether the Discussion is not marked as read |
+| `reason` | `string` | [Notification reason](https://docs.github.com/en/rest/activity/notifications#about-notification-reasons) (`review_requested`, `assign`, `author`, `comment`, `mention`, `ci_activity`, ...) | Same as PR | Same as PR |
+| `updated_at` | `time.Time` | When the notification was last updated | Same as PR | Same as PR |
+| `last_read_at` | `time.Time` | When the notification was last read (zero if never read) | Same as PR | Same as PR |
+| `author_is_me` | `bool` | Whether I created the PR | Whether I created the Issue | Whether I created the Discussion |
+| `my_review` | `string` | My latest `APPROVED` / `CHANGES_REQUESTED` / `DISMISSED` review, or else my latest review state (`COMMENTED`). Empty if I have not reviewed | N/A | N/A |
+| `review_decision` | `string` | `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or empty | N/A | N/A |
+| `new_comments_by_others` | `bool` | Whether someone other than me (not a bot) commented or reviewed after `last_read_at` (checks the last 10 comments and reviews) | Same as PR, comments only | N/A |
+| `new_commenters` | `[]string` | Who commented or reviewed after `last_read_at`, except me. Bots end with `[bot]` | Same as PR, comments only | N/A |
+
+`status_passed`, `checks_passed` and `passed` all reflect the combined state of commit statuses and check runs of the head commit (a commit without any status or check counts as passed).
+
+Workflow run notifications (`ci_activity`, subject type `CheckSuite`) have the following fields. `html_url` points to the Actions page filtered by the branch.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `is_check_suite` | `bool` | Always `true` for workflow run notifications |
+| `workflow` | `string` | Workflow name |
+| `branch` | `string` | Branch name |
+| `conclusion` | `string` | Word in the title, such as `failed`, `succeeded` or `cancelled` |
 
 ## Condition Evaluation System
 
