@@ -9,16 +9,18 @@ import (
 )
 
 type Action struct {
-	Max        int      `yaml:"max"`        // Maximum number of issues/pull requests to process
-	Conditions []string `yaml:"conditions"` // Conditions to match issues/pull requests
+	Max        int      `yaml:"max"`                 // Maximum number of issues/pull requests to process
+	Conditions []string `yaml:"conditions"`          // Conditions to match issues/pull requests
+	ThenDone   bool     `yaml:"then_done,omitempty"` // Mark as done what was opened (open only)
 }
 
 type Profile struct {
-	Done        Action `yaml:"done,omitempty"`        // Mark as done issues/pull requests that match the conditions
-	Unsubscribe Action `yaml:"unsubscribe,omitempty"` // Unsubscribe from issues/pull requests that match the conditions
-	Read        Action `yaml:"read,omitempty"`        // Mark as read issues/pull requests that match the conditions
-	Open        Action `yaml:"open,omitempty"`        // Open issues/pull requests that match the conditions
-	List        Action `yaml:"list,omitempty"`        // List issues/pull requests that match the conditions
+	IncludeRead bool   `yaml:"include_read,omitempty"` // Also triage read notifications that are not done
+	Done        Action `yaml:"done,omitempty"`         // Mark as done issues/pull requests that match the conditions
+	Unsubscribe Action `yaml:"unsubscribe,omitempty"`  // Unsubscribe from issues/pull requests that match the conditions
+	Read        Action `yaml:"read,omitempty"`         // Mark as read issues/pull requests that match the conditions
+	Open        Action `yaml:"open,omitempty"`         // Open issues/pull requests that match the conditions
+	List        Action `yaml:"list,omitempty"`         // List issues/pull requests that match the conditions
 }
 
 var defaultProfile = &Profile{
