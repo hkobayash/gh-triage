@@ -30,7 +30,6 @@ type fakeGitHub struct {
 	graphqlCalls  int
 	graphqlStatus int
 	done          []string
-	read          []string
 }
 
 func (f *fakeGitHub) handler(t *testing.T) http.Handler {
@@ -58,12 +57,6 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("PATCH /notifications/threads/{id}", func(w http.ResponseWriter, r *http.Request) {
-		f.mu.Lock()
-		f.read = append(f.read, r.PathValue("id"))
-		f.mu.Unlock()
-		w.WriteHeader(http.StatusResetContent)
-	})
 	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.graphqlCalls++
@@ -90,12 +83,7 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 			if _, err := fmt.Sscanf(strings.NewReplacer(`"`, " ", ",name:", " ", "){", " ", "(number:", " ").Replace(rest), "%s %s %s %d", &owner, &repo, &kind, &number); err != nil {
 				t.Errorf("parse alias %d: %v", i, err)
 			}
-			payload, ok := f.pulls[fmt.Sprintf("%s/%s#%d", owner, repo, number)]
-			if !ok {
-				data[fmt.Sprintf("i%d", i)] = map[string]any{kind: nil}
-				continue
-			}
-			data[fmt.Sprintf("i%d", i)] = map[string]any{kind: payload}
+			data[fmt.Sprintf("i%d", i)] = map[string]any{kind: f.pulls[fmt.Sprintf("%s/%s#%d", owner, repo, number)]}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 	})
@@ -103,20 +91,23 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 }
 
 func notification(id, typ, reason string, unread bool, number int, title string) map[string]any {
+	subjectURL := ""
+	switch typ {
+	case "PullRequest":
+		subjectURL = fmt.Sprintf("https://api.github.com/repos/org/repo/pulls/%d", number)
+	case "Issue":
+		subjectURL = fmt.Sprintf("https://api.github.com/repos/org/repo/issues/%d", number)
+	case "Discussion":
+		subjectURL = fmt.Sprintf("https://api.github.com/repos/org/repo/discussions/%d", number)
+	}
 	n := map[string]any{
 		"id":           id,
 		"reason":       reason,
 		"unread":       unread,
 		"updated_at":   "2026-12-10T00:00:00Z",
 		"last_read_at": lastRead,
-		"repository":   map[string]any{"name": "repo", "owner": map[string]any{"login": "org"}},
-		"subject":      map[string]any{"type": typ, "title": title, "url": ""},
-	}
-	switch typ {
-	case "PullRequest":
-		n["subject"] = map[string]any{"type": typ, "title": title, "url": fmt.Sprintf("https://api.github.com/repos/org/repo/pulls/%d", number)}
-	case "Issue":
-		n["subject"] = map[string]any{"type": typ, "title": title, "url": fmt.Sprintf("https://api.github.com/repos/org/repo/issues/%d", number)}
+		"repository":   map[string]any{"name": "repo", "owner": map[string]any{"login": "org"}, "html_url": "https://github.com/org/repo"},
+		"subject":      map[string]any{"type": typ, "title": title, "url": subjectURL},
 	}
 	return n
 }
@@ -131,7 +122,7 @@ func comment(typ string, a map[string]any, at string) map[string]any {
 
 func pull(author string, opinionated []map[string]any, timeline []map[string]any) map[string]any {
 	return map[string]any{
-		"url": "https://github.com/org/repo/pull/x", "state": "OPEN", "isDraft": false, "merged": false, "closed": false,
+		"url": "https://github.com/org/repo/pull/x", "isDraft": false, "merged": false, "closed": false,
 		"mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "APPROVED",
 		"author":                   actor(author),
 		"labels":                   map[string]any{"nodes": []any{}},
@@ -153,7 +144,7 @@ func newTestClient(t *testing.T, cfg *profile.Profile, f *fakeGitHub) (*Client, 
 	u, _ := url.Parse(srv.URL + "/")
 	gc.BaseURL = u
 	out := &bytes.Buffer{}
-	c := newClient(cfg, gc, out, false)
+	c := newClient(cfg, gc, srv.URL+"/graphql", out, false)
 	opened := &[]string{}
 	c.openURL = func(u string) error {
 		*opened = append(*opened, u)
@@ -164,22 +155,10 @@ func newTestClient(t *testing.T, cfg *profile.Profile, f *fakeGitHub) (*Client, 
 
 func collectFields(t *testing.T, c *Client) map[string]map[string]any {
 	t.Helper()
-	ctx := context.Background()
-	me, err := c.login(ctx)
+	items, err := c.collect(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	ns, err := c.listNotifications(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var items []*item
-	for _, n := range ns {
-		if it := newItem(n, me); it != nil {
-			items = append(items, it)
-		}
-	}
-	c.enrich(ctx, items, me)
 	got := map[string]map[string]any{}
 	for _, it := range items {
 		if !it.skip {
@@ -200,6 +179,8 @@ func TestFields(t *testing.T) {
 			notification("3", "PullRequest", "review_requested", true, 3, "only bot and old comments"),
 			notification("4", "CheckSuite", "ci_activity", true, 0, "Build and test workflow run failed for feat/x branch"),
 			notification("5", "PullRequest", "review_requested", true, 404, "deleted"),
+			notification("6", "Discussion", "mention", true, 7, "a discussion"),
+			notification("7", "PullRequest", "review_requested", true, 8, "bot and team reviewers"),
 		},
 		pulls: map[string]any{
 			"org/repo#1": pull("me", nil, nil),
@@ -207,6 +188,16 @@ func TestFields(t *testing.T) {
 				comment("IssueComment", actor("me"), after),
 				comment("PullRequestReview", actor("alice"), after),
 			}),
+			"org/repo#8": func() map[string]any {
+				p := pull("alice", nil, nil)
+				p["reviewRequests"] = map[string]any{"nodes": []any{
+					map[string]any{"requestedReviewer": map[string]any{"__typename": "Bot", "login": "copilot"}},
+					map[string]any{"requestedReviewer": map[string]any{"__typename": "Team", "login": "infra"}},
+					map[string]any{"requestedReviewer": actor("me")},
+				}}
+				return p
+			}(),
+			"org/repo#7": map[string]any{"url": "https://github.com/org/repo/discussions/7", "closed": true, "isAnswered": true, "author": actor("me"), "labels": map[string]any{"nodes": []any{}}},
 			"org/repo#3": pull("bob", nil, []map[string]any{
 				comment("IssueComment", bot, after),
 				comment("IssueComment", actor("carol"), before),
@@ -237,6 +228,12 @@ func TestFields(t *testing.T) {
 		{"4", "conclusion", "failed"},
 		{"4", "branch", "feat/x"},
 		{"4", "html_url", "https://github.com/org/repo/actions?query=branch%3Afeat%2Fx"},
+		{"6", "is_discussion", true},
+		{"6", "answered", true},
+		{"6", "author_is_me", true},
+		{"6", "state", "closed"},
+		{"7", "reviewers", []string{"copilot[bot]", "me"}},
+		{"7", "review_teams", []string{"infra"}},
 	}
 	for _, tt := range tests {
 		m, ok := got[tt.id]
@@ -333,10 +330,10 @@ func TestListOutput(t *testing.T) {
 
 func TestNewCommentsIgnoresOlderThanLastRead(t *testing.T) {
 	lr, _ := time.Parse(time.RFC3339, lastRead)
-	tl := gqlTimeline{Nodes: []gqlTimelineItem{
+	tl := []gqlTimelineItem{
 		{Author: &gqlActor{Typename: "User", Login: "alice"}, CreatedAt: lr},
 		{Author: &gqlActor{Typename: "User", Login: "me"}, CreatedAt: lr.Add(time.Hour)},
-	}}
+	}
 	found, who := newComments(tl, lr, "me")
 	if found || len(who) != 0 {
 		t.Errorf("newComments = %v %v, want false []", found, who)
@@ -358,5 +355,23 @@ func TestRateLimitStopsWithoutSplitting(t *testing.T) {
 	}
 	if len(f.done) != 0 {
 		t.Errorf("done = %v, want none: unfetched notifications must not be processed", f.done)
+	}
+}
+
+func TestServerErrorSplitsBatch(t *testing.T) {
+	ns := []map[string]any{
+		notification("1", "PullRequest", "review_requested", true, 1, "pr"),
+		notification("2", "PullRequest", "review_requested", true, 2, "pr"),
+	}
+	f := &fakeGitHub{notifications: ns, graphqlStatus: http.StatusBadGateway}
+	c, _, _ := newTestClient(t, &profile.Profile{Done: profile.Action{Max: 100, Conditions: []string{"*"}}}, f)
+	if err := c.Triage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.graphqlCalls != 3 {
+		t.Errorf("graphql calls = %d, want 3 (the batch, then each half)", f.graphqlCalls)
+	}
+	if len(f.done) != 0 {
+		t.Errorf("done = %v, want none", f.done)
 	}
 }
