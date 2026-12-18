@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -99,21 +100,39 @@ func newClient(cfg *profile.Profile, client *github.Client, graphQLURL string, w
 }
 
 func (c *Client) Triage(ctx context.Context) error {
-	cfg := c.config
-	if cfg.Done.Max <= 0 && cfg.Unsubscribe.Max <= 0 && cfg.Read.Max <= 0 && cfg.Open.Max <= 0 && cfg.List.Max <= 0 {
+	r := c.newRun()
+	if !r.active() {
 		return nil
 	}
-	items, err := c.collect(ctx)
+	items, err := c.items(ctx)
 	if err != nil {
 		return err
 	}
-	return c.act(ctx, items)
+	stopped := false
+	for window := range windows(items) {
+		if !r.active() {
+			if c.verbose {
+				slog.Info("All actions reached max or have no conditions; skipping the remaining notifications")
+			}
+			break
+		}
+		if err := c.enrich(ctx, window, !stopped); err != nil {
+			slog.Warn("Stopped fetching pull requests, issues and discussions; the remaining ones are skipped", "error", err)
+			stopped = true
+		}
+		for _, it := range window {
+			if err := r.decide(ctx, it); err != nil {
+				_ = r.wait()
+				return err
+			}
+		}
+	}
+	return r.wait()
 }
 
-// collect fetches every notification and the pull requests, issues and
-// discussions they point to. Nothing is changed on GitHub until act, so that
-// marking threads as done or read does not shift the pages being read.
-func (c *Client) collect(ctx context.Context) ([]*item, error) {
+// items lists every notification page before anything is changed on GitHub,
+// so that marking threads as done or read does not shift the pages being read.
+func (c *Client) items(ctx context.Context) ([]*item, error) {
 	if c.me == "" {
 		u, _, err := c.client.Users.Get(ctx, "")
 		if err != nil {
@@ -131,7 +150,6 @@ func (c *Client) collect(ctx context.Context) ([]*item, error) {
 			items = append(items, it)
 		}
 	}
-	c.enrich(ctx, items)
 	return items, nil
 }
 
@@ -261,30 +279,65 @@ func newItem(n *github.Notification, me string) *item {
 	return it
 }
 
-func (c *Client) enrich(ctx context.Context, items []*item) {
+// fetchedByGraphQL reports whether an item is filled in by a batched query.
+func fetchedByGraphQL(it *item) bool {
+	switch it.subjectType {
+	case "PullRequest", "Issue", "Discussion":
+		return true
+	}
+	return false
+}
+
+// windows splits items in order so that each window holds graphQLBatchSize
+// items for one query, plus the notifications in between that need no query.
+func windows(items []*item) iter.Seq[[]*item] {
+	return func(yield func([]*item) bool) {
+		start, n := 0, 0
+		for i, it := range items {
+			if !fetchedByGraphQL(it) {
+				continue
+			}
+			if n == graphQLBatchSize {
+				if !yield(items[start:i]) {
+					return
+				}
+				start, n = i, 0
+			}
+			n++
+		}
+		if start < len(items) {
+			yield(items[start:])
+		}
+	}
+}
+
+// enrich fetches what the items point to. Queries run one at a time: GitHub's
+// secondary rate limits count concurrent requests and the server time each
+// query takes. When GitHub rejects a query, the items it could not fetch are
+// skipped and the error is returned so that the caller stops querying; with
+// query false, they are skipped without a query.
+func (c *Client) enrich(ctx context.Context, items []*item, query bool) error {
 	var batch []*item
 	for _, it := range items {
-		switch it.subjectType {
-		case "PullRequest", "Issue", "Discussion":
+		switch {
+		case fetchedByGraphQL(it):
 			batch = append(batch, it)
-		case "Release":
+		case it.subjectType == "Release":
 			c.enrichRelease(ctx, it)
 		}
 	}
-	// Queries run one at a time: GitHub's secondary rate limits count
-	// concurrent requests and the server time each query takes.
-	stopped := false
-	for chunk := range slices.Chunk(batch, graphQLBatchSize) {
-		if stopped {
-			skipAll(chunk)
-			continue
-		}
-		if err := c.enrichBatchOrSplit(ctx, chunk); err != nil {
-			slog.Warn("Stopped fetching pull requests, issues and discussions; the remaining ones are skipped", "error", err)
-			skipAll(chunk)
-			stopped = true
-		}
+	if len(batch) == 0 {
+		return nil
 	}
+	if !query {
+		skipAll(batch)
+		return nil
+	}
+	if err := c.enrichBatchOrSplit(ctx, batch); err != nil {
+		skipAll(batch)
+		return err
+	}
+	return nil
 }
 
 func skipAll(items []*item) {
@@ -721,92 +774,113 @@ const (
 	opRead
 )
 
-type decision struct {
-	it   *item
-	open bool
-	op   operation
+// run holds the state of one Triage: the remaining max of each action and
+// the API calls that mark notifications.
+type run struct {
+	c                                                 *Client
+	doneLeft, unsubLeft, readLeft, openLeft, listLeft int
+	eg                                                errgroup.Group
+	mu                                                sync.Mutex
+	errs                                              []error
 }
 
-// act decides every action in notification order before calling the API, so
-// that the max limits pick the same notifications on every run.
-func (c *Client) act(ctx context.Context, items []*item) error {
+func (c *Client) newRun() *run {
 	cfg := c.config
-	doneLeft, unsubLeft, readLeft, openLeft, listLeft := cfg.Done.Max, cfg.Unsubscribe.Max, cfg.Read.Max, cfg.Open.Max, cfg.List.Max
-	var decisions []decision
-	for _, it := range items {
-		if it.skip {
-			continue
-		}
-		d := decision{it: it}
-		m := it.m
-		switch {
-		case openLeft > 0 && evalCond(cfg.Open.Conditions, m):
-			d.open = true
-			openLeft--
-			if cfg.Open.ThenDone {
-				d.op = opDone
-			}
-		case doneLeft > 0 && evalCond(cfg.Done.Conditions, m):
-			d.op = opDone
-			doneLeft--
-		case unsubLeft > 0 && evalCond(cfg.Unsubscribe.Conditions, m):
-			d.op = opUnsubscribe
-			unsubLeft--
-		case readLeft > 0 && m["unread"] == true && evalCond(cfg.Read.Conditions, m):
-			d.op = opRead
-			readLeft--
-		}
-		if d.open || d.op != opNone {
-			m["unread"] = false
-		}
-		if listLeft > 0 && evalCond(cfg.List.Conditions, m) {
-			listLeft--
-			if err := c.printItem(it); err != nil {
-				return err
-			}
-		}
-		decisions = append(decisions, d)
+	r := &run{
+		c:         c,
+		doneLeft:  cfg.Done.Max,
+		unsubLeft: cfg.Unsubscribe.Max,
+		readLeft:  cfg.Read.Max,
+		openLeft:  cfg.Open.Max,
+		listLeft:  cfg.List.Max,
 	}
+	r.eg.SetLimit(apiConcurrency)
+	return r
+}
 
-	var errs []error
-	for i := range decisions {
-		d := &decisions[i]
-		if !d.open {
-			continue
+// active reports whether any action can still match, so that the remaining
+// notifications are not fetched for nothing.
+func (r *run) active() bool {
+	cfg := r.c.config
+	return (r.openLeft > 0 && len(cfg.Open.Conditions) > 0) ||
+		(r.doneLeft > 0 && len(cfg.Done.Conditions) > 0) ||
+		(r.unsubLeft > 0 && len(cfg.Unsubscribe.Conditions) > 0) ||
+		(r.readLeft > 0 && len(cfg.Read.Conditions) > 0) ||
+		(r.listLeft > 0 && len(cfg.List.Conditions) > 0)
+}
+
+// decide picks the action for an item in notification order, so that the max
+// limits pick the same notifications on every run. It opens the browser at
+// once and leaves marking the notification to background API calls.
+func (r *run) decide(ctx context.Context, it *item) error {
+	if it.skip {
+		return nil
+	}
+	cfg := r.c.config
+	open, op := false, opNone
+	m := it.m
+	switch {
+	case r.openLeft > 0 && evalCond(cfg.Open.Conditions, m):
+		open = true
+		r.openLeft--
+		if cfg.Open.ThenDone {
+			op = opDone
 		}
-		if err := c.openURL(d.it.htmlURL()); err != nil {
-			errs = append(errs, fmt.Errorf("failed to open %s: %w", d.it.htmlURL(), err))
-			d.op = opNone
+	case r.doneLeft > 0 && evalCond(cfg.Done.Conditions, m):
+		op = opDone
+		r.doneLeft--
+	case r.unsubLeft > 0 && evalCond(cfg.Unsubscribe.Conditions, m):
+		op = opUnsubscribe
+		r.unsubLeft--
+	case r.readLeft > 0 && m["unread"] == true && evalCond(cfg.Read.Conditions, m):
+		op = opRead
+		r.readLeft--
+	}
+	if open || op != opNone {
+		m["unread"] = false
+	}
+	if r.listLeft > 0 && evalCond(cfg.List.Conditions, m) {
+		r.listLeft--
+		if err := r.c.printItem(it); err != nil {
+			return err
 		}
 	}
-
-	var emu sync.Mutex
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.SetLimit(apiConcurrency)
-	for _, d := range decisions {
-		if d.op == opNone {
-			continue
+	if open {
+		if err := r.c.openURL(it.htmlURL()); err != nil {
+			r.addErr(fmt.Errorf("failed to open %s: %w", it.htmlURL(), err))
+			op = opNone
 		}
-		eg.Go(func() error {
-			if err := c.apply(ctx, d); err != nil {
-				slog.Warn("Failed to update notification", "owner", d.it.owner, "repo", d.it.repo, "number", d.it.number, "error", err)
-				emu.Lock()
-				errs = append(errs, err)
-				emu.Unlock()
+	}
+	if op != opNone {
+		r.eg.Go(func() error {
+			if err := r.c.apply(ctx, it, op); err != nil {
+				slog.Warn("Failed to update notification", "owner", it.owner, "repo", it.repo, "number", it.number, "error", err)
+				r.addErr(err)
 			}
 			return nil
 		})
 	}
-	_ = eg.Wait()
-	if len(errs) > 0 {
-		return fmt.Errorf("%d notification(s) failed: %w", len(errs), errors.Join(errs...))
+	return nil
+}
+
+func (r *run) addErr(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.errs = append(r.errs, err)
+}
+
+// wait waits for the API calls and reports every failure.
+func (r *run) wait() error {
+	_ = r.eg.Wait()
+	if len(r.errs) > 0 {
+		return fmt.Errorf("%d notification(s) failed: %w", len(r.errs), errors.Join(r.errs...))
 	}
 	return nil
 }
 
-func (c *Client) apply(ctx context.Context, d decision) error {
-	id := d.it.n.GetID()
-	switch d.op {
+func (c *Client) apply(ctx context.Context, it *item, op operation) error {
+	id := it.n.GetID()
+	switch op {
 	case opDone:
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
