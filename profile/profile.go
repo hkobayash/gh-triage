@@ -83,7 +83,7 @@ func Load(name string) (*Profile, error) {
 				if err != nil {
 					return nil, err
 				}
-				if err := os.WriteFile(p, data, 0600); err != nil {
+				if err := os.WriteFile(p, data, 0600); err != nil { //nolint:gosec // p is built from the data directory and the profile name the user passes.
 					return nil, err
 				}
 				// Remove old config.yml
