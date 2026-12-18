@@ -1,5 +1,8 @@
 # Changelog
 
+## [v0.12.0](https://github.com/hkobayash/gh-triage/compare/v0.11.0...v0.12.0) - 2026-12-18
+- Fetch subjects with batched GraphQL, triage read notifications, and add review fields by @hkobayash in https://github.com/hkobayash/gh-triage/pull/1
+
 ## [v0.11.0](https://github.com/k1LoW/gh-triage/compare/v0.10.2...v0.11.0) - 2025-11-26
 - chore: setup tagpr labels by @k1LoW in https://github.com/k1LoW/gh-triage/pull/50
 - feat: support discussions by @k1LoW in https://github.com/k1LoW/gh-triage/pull/52
