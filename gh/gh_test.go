@@ -166,9 +166,8 @@ func collectFields(t *testing.T, c *Client) map[string]map[string]any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := c.newRun(context.Background())
-	for window := range slices.Chunk(items, graphQLBatchSize) {
-		r.enrich(window)
+	if err := c.enrich(context.Background(), items, true); err != nil {
+		t.Fatal(err)
 	}
 	got := map[string]map[string]any{}
 	for _, it := range items {
@@ -453,5 +452,19 @@ func TestStopsFetchingWhenActionsAreUsedUp(t *testing.T) {
 	}
 	if len(*opened) != 2 || len(f.done) != 2 {
 		t.Errorf("opened %d, done %d, want 2 and 2", len(*opened), len(f.done))
+	}
+}
+
+func TestWindowsCountOnlyQueriedItems(t *testing.T) {
+	var items []*item
+	for range 60 {
+		items = append(items, &item{subjectType: "PullRequest"}, &item{subjectType: "CheckSuite"})
+	}
+	var sizes []int
+	for w := range windows(items) {
+		sizes = append(sizes, len(slices.DeleteFunc(slices.Clone(w), func(it *item) bool { return !fetchedByGraphQL(it) })))
+	}
+	if !slices.Equal(sizes, []int{25, 25, 10}) {
+		t.Errorf("queried items per window = %v, want [25 25 10]", sizes)
 	}
 }

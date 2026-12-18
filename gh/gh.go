@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -99,25 +100,28 @@ func newClient(cfg *profile.Profile, client *github.Client, graphQLURL string, w
 }
 
 func (c *Client) Triage(ctx context.Context) error {
-	cfg := c.config
-	if cfg.Done.Max <= 0 && cfg.Unsubscribe.Max <= 0 && cfg.Read.Max <= 0 && cfg.Open.Max <= 0 && cfg.List.Max <= 0 {
+	r := c.newRun()
+	if !r.active() {
 		return nil
 	}
 	items, err := c.items(ctx)
 	if err != nil {
 		return err
 	}
-	r := c.newRun(ctx)
-	for window := range slices.Chunk(items, graphQLBatchSize) {
+	stopped := false
+	for window := range windows(items) {
 		if !r.active() {
 			if c.verbose {
 				slog.Info("All actions reached max or have no conditions; skipping the remaining notifications")
 			}
 			break
 		}
-		r.enrich(window)
+		if err := c.enrich(ctx, window, !stopped); err != nil {
+			slog.Warn("Stopped fetching pull requests, issues and discussions; the remaining ones are skipped", "error", err)
+			stopped = true
+		}
 		for _, it := range window {
-			if err := r.decide(it); err != nil {
+			if err := r.decide(ctx, it); err != nil {
 				_ = r.wait()
 				return err
 			}
@@ -275,31 +279,65 @@ func newItem(n *github.Notification, me string) *item {
 	return it
 }
 
+// fetchedByGraphQL reports whether an item is filled in by a batched query.
+func fetchedByGraphQL(it *item) bool {
+	switch it.subjectType {
+	case "PullRequest", "Issue", "Discussion":
+		return true
+	}
+	return false
+}
+
+// windows splits items in order so that each window holds graphQLBatchSize
+// items for one query, plus the notifications in between that need no query.
+func windows(items []*item) iter.Seq[[]*item] {
+	return func(yield func([]*item) bool) {
+		start, n := 0, 0
+		for i, it := range items {
+			if !fetchedByGraphQL(it) {
+				continue
+			}
+			if n == graphQLBatchSize {
+				if !yield(items[start:i]) {
+					return
+				}
+				start, n = i, 0
+			}
+			n++
+		}
+		if start < len(items) {
+			yield(items[start:])
+		}
+	}
+}
+
 // enrich fetches what the items point to. Queries run one at a time: GitHub's
 // secondary rate limits count concurrent requests and the server time each
-// query takes. Once GitHub rejects a query, the rest of the run is skipped.
-func (r *run) enrich(items []*item) {
+// query takes. When GitHub rejects a query, the items it could not fetch are
+// skipped and the error is returned so that the caller stops querying; with
+// query false, they are skipped without a query.
+func (c *Client) enrich(ctx context.Context, items []*item, query bool) error {
 	var batch []*item
 	for _, it := range items {
-		switch it.subjectType {
-		case "PullRequest", "Issue", "Discussion":
+		switch {
+		case fetchedByGraphQL(it):
 			batch = append(batch, it)
-		case "Release":
-			r.c.enrichRelease(r.ctx, it)
+		case it.subjectType == "Release":
+			c.enrichRelease(ctx, it)
 		}
 	}
 	if len(batch) == 0 {
-		return
+		return nil
 	}
-	if r.stopped {
+	if !query {
 		skipAll(batch)
-		return
+		return nil
 	}
-	if err := r.c.enrichBatchOrSplit(r.ctx, batch); err != nil {
-		slog.Warn("Stopped fetching pull requests, issues and discussions; the remaining ones are skipped", "error", err)
+	if err := c.enrichBatchOrSplit(ctx, batch); err != nil {
 		skipAll(batch)
-		r.stopped = true
+		return err
 	}
+	return nil
 }
 
 func skipAll(items []*item) {
@@ -736,29 +774,20 @@ const (
 	opRead
 )
 
-type decision struct {
-	it   *item
-	open bool
-	op   operation
-}
-
 // run holds the state of one Triage: the remaining max of each action and
 // the API calls that mark notifications.
 type run struct {
 	c                                                 *Client
-	ctx                                               context.Context
 	doneLeft, unsubLeft, readLeft, openLeft, listLeft int
-	stopped                                           bool
 	eg                                                errgroup.Group
 	mu                                                sync.Mutex
 	errs                                              []error
 }
 
-func (c *Client) newRun(ctx context.Context) *run {
+func (c *Client) newRun() *run {
 	cfg := c.config
 	r := &run{
 		c:         c,
-		ctx:       ctx,
 		doneLeft:  cfg.Done.Max,
 		unsubLeft: cfg.Unsubscribe.Max,
 		readLeft:  cfg.Read.Max,
@@ -783,31 +812,31 @@ func (r *run) active() bool {
 // decide picks the action for an item in notification order, so that the max
 // limits pick the same notifications on every run. It opens the browser at
 // once and leaves marking the notification to background API calls.
-func (r *run) decide(it *item) error {
+func (r *run) decide(ctx context.Context, it *item) error {
 	if it.skip {
 		return nil
 	}
 	cfg := r.c.config
-	d := decision{it: it}
+	open, op := false, opNone
 	m := it.m
 	switch {
 	case r.openLeft > 0 && evalCond(cfg.Open.Conditions, m):
-		d.open = true
+		open = true
 		r.openLeft--
 		if cfg.Open.ThenDone {
-			d.op = opDone
+			op = opDone
 		}
 	case r.doneLeft > 0 && evalCond(cfg.Done.Conditions, m):
-		d.op = opDone
+		op = opDone
 		r.doneLeft--
 	case r.unsubLeft > 0 && evalCond(cfg.Unsubscribe.Conditions, m):
-		d.op = opUnsubscribe
+		op = opUnsubscribe
 		r.unsubLeft--
 	case r.readLeft > 0 && m["unread"] == true && evalCond(cfg.Read.Conditions, m):
-		d.op = opRead
+		op = opRead
 		r.readLeft--
 	}
-	if d.open || d.op != opNone {
+	if open || op != opNone {
 		m["unread"] = false
 	}
 	if r.listLeft > 0 && evalCond(cfg.List.Conditions, m) {
@@ -816,15 +845,15 @@ func (r *run) decide(it *item) error {
 			return err
 		}
 	}
-	if d.open {
+	if open {
 		if err := r.c.openURL(it.htmlURL()); err != nil {
 			r.addErr(fmt.Errorf("failed to open %s: %w", it.htmlURL(), err))
-			d.op = opNone
+			op = opNone
 		}
 	}
-	if d.op != opNone {
+	if op != opNone {
 		r.eg.Go(func() error {
-			if err := r.c.apply(r.ctx, d); err != nil {
+			if err := r.c.apply(ctx, it, op); err != nil {
 				slog.Warn("Failed to update notification", "owner", it.owner, "repo", it.repo, "number", it.number, "error", err)
 				r.addErr(err)
 			}
@@ -849,9 +878,9 @@ func (r *run) wait() error {
 	return nil
 }
 
-func (c *Client) apply(ctx context.Context, d decision) error {
-	id := d.it.n.GetID()
-	switch d.op {
+func (c *Client) apply(ctx context.Context, it *item, op operation) error {
+	id := it.n.GetID()
+	switch op {
 	case opDone:
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil {
