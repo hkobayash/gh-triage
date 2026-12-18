@@ -107,7 +107,7 @@ By default, an item that matches `open` is not processed by `done`, `unsubscribe
 
 The profile also accepts the following top-level option:
 
-- `include_read` (default `false`): Also process notifications that are already read but not done. When `false`, only unread notifications are processed.
+- `include_read` (default `false`): Also process notifications that are already read but not done. When `false`, only unread notifications are processed. With `include_read: true`, a read notification that matches `open` is opened again on every run until it is done; add `unread` to the `open` conditions to open only new activity. `read` skips notifications that are already read.
 
 Notifications are fetched once per run, then pull requests and issues are fetched with batched GraphQL queries. The `max` limits are applied in notification order (most recently updated first), so the same notifications are chosen on every run.
 

@@ -30,6 +30,7 @@ type fakeGitHub struct {
 	graphqlCalls  int
 	graphqlStatus int
 	done          []string
+	read          []string
 }
 
 func (f *fakeGitHub) handler(t *testing.T) http.Handler {
@@ -56,6 +57,12 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		f.done = append(f.done, r.PathValue("id"))
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("PATCH /notifications/threads/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.read = append(f.read, r.PathValue("id"))
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusResetContent)
 	})
 	mux.HandleFunc("POST /graphql", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -373,5 +380,54 @@ func TestServerErrorSplitsBatch(t *testing.T) {
 	}
 	if len(f.done) != 0 {
 		t.Errorf("done = %v, want none", f.done)
+	}
+}
+
+func TestNewCommentsUsesSubmittedAtForReviews(t *testing.T) {
+	lr, _ := time.Parse(time.RFC3339, lastRead)
+	started := lr.Add(-time.Hour)
+	submitted := lr.Add(time.Hour)
+	tl := []gqlTimelineItem{
+		{Author: &gqlActor{Typename: "User", Login: "alice"}, CreatedAt: started, SubmittedAt: &submitted},
+	}
+	found, who := newComments(tl, lr, "me")
+	if !found || len(who) != 1 {
+		t.Errorf("newComments = %v %v, want true [alice]", found, who)
+	}
+}
+
+func TestSplittable(t *testing.T) {
+	tests := []struct {
+		err  error
+		want bool
+	}{
+		{&queryError{message: "Something went wrong while executing your query. This may be the result of a timeout"}, true},
+		{&queryError{message: "API rate limit exceeded", errType: "RATE_LIMITED"}, false},
+		{&queryError{message: "Field 'foo' doesn't exist on type 'PullRequest'"}, false},
+		{&github.ErrorResponse{Response: &http.Response{StatusCode: http.StatusBadGateway}}, true},
+		{&github.ErrorResponse{Response: &http.Response{StatusCode: http.StatusForbidden}}, false},
+		{&github.AbuseRateLimitError{}, false},
+		{io.ErrUnexpectedEOF, true},
+	}
+	for _, tt := range tests {
+		if got := splittable(tt.err); got != tt.want {
+			t.Errorf("splittable(%v) = %v, want %v", tt.err, got, tt.want)
+		}
+	}
+}
+
+func TestReadSkipsAlreadyRead(t *testing.T) {
+	ns := []map[string]any{
+		notification("1", "PullRequest", "review_requested", false, 1, "already read"),
+		notification("2", "PullRequest", "review_requested", true, 2, "unread"),
+	}
+	pulls := map[string]any{"org/repo#1": pull("alice", nil, nil), "org/repo#2": pull("alice", nil, nil)}
+	f := &fakeGitHub{notifications: ns, pulls: pulls}
+	c, _, _ := newTestClient(t, &profile.Profile{IncludeRead: true, Read: profile.Action{Max: 1, Conditions: []string{"*"}}}, f)
+	if err := c.Triage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.read, []string{"2"}) {
+		t.Errorf("read = %v, want [2]: an already read notification must not use up max", f.read)
 	}
 }

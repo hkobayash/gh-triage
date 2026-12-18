@@ -321,14 +321,24 @@ func (c *Client) enrichBatchOrSplit(ctx context.Context, items []*item) error {
 	return nil
 }
 
-// queryError is a GraphQL response with errors and no data, which fails the
-// same way however the query is split.
+// queryError is a GraphQL response with errors and no data.
 type queryError struct {
 	message string
+	errType string
 }
 
 func (e *queryError) Error() string {
 	return "graphql: " + e.message
+}
+
+// serverSide reports whether the server gave up on the query, which GitHub
+// reports with HTTP 200, rather than rejecting it (rate limit, invalid query).
+func (e *queryError) serverSide() bool {
+	if e.errType == "RATE_LIMITED" {
+		return false
+	}
+	msg := strings.ToLower(e.message)
+	return strings.Contains(msg, "timeout") || strings.Contains(msg, "something went wrong")
 }
 
 // splittable reports whether a smaller query may succeed: the server failed
@@ -338,10 +348,13 @@ func splittable(err error) bool {
 	if errors.As(err, &errResp) {
 		return errResp.Response != nil && errResp.Response.StatusCode >= http.StatusInternalServerError
 	}
+	var qErr *queryError
+	if errors.As(err, &qErr) {
+		return qErr.serverSide()
+	}
 	var rateErr *github.RateLimitError
 	var abuseErr *github.AbuseRateLimitError
-	var qErr *queryError
-	return !errors.As(err, &rateErr) && !errors.As(err, &abuseErr) && !errors.As(err, &qErr)
+	return !errors.As(err, &rateErr) && !errors.As(err, &abuseErr)
 }
 
 func (c *Client) enrichRelease(ctx context.Context, it *item) {
@@ -395,8 +408,18 @@ type gqlLogin struct {
 }
 
 type gqlTimelineItem struct {
-	Author    *gqlActor `json:"author"`
-	CreatedAt time.Time `json:"createdAt"`
+	Author      *gqlActor  `json:"author"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	SubmittedAt *time.Time `json:"submittedAt"`
+}
+
+// postedAt is when others could see the item: a review is posted when it is
+// submitted, which can be long after it was started.
+func (t gqlTimelineItem) postedAt() time.Time {
+	if t.SubmittedAt != nil {
+		return *t.SubmittedAt
+	}
+	return t.CreatedAt
 }
 
 // gqlCommon holds the fields of pull requests, issues and discussions.
@@ -478,18 +501,17 @@ commits(last:1){nodes{commit{statusCheckRollup{state}}}}`
 
 const discussionFields = commonFields + ` isAnswered`
 
-func timelineField(isPullRequest bool, since time.Time) string {
+// timelineField fetches the latest comments and reviews. They are compared with
+// last_read_at locally rather than with the since argument, so that a review
+// started before last_read_at and submitted after it is not dropped.
+func timelineField(isPullRequest bool) string {
 	itemTypes := "ISSUE_COMMENT"
 	fragments := "... on IssueComment{author{" + actorFields + "} createdAt}"
 	if isPullRequest {
 		itemTypes += ",PULL_REQUEST_REVIEW"
-		fragments += " ... on PullRequestReview{author{" + actorFields + "} createdAt}"
+		fragments += " ... on PullRequestReview{author{" + actorFields + "} createdAt submittedAt}"
 	}
-	args := fmt.Sprintf("last:%d,itemTypes:[%s]", timelineItemsLimit, itemTypes)
-	if !since.IsZero() {
-		args += fmt.Sprintf(",since:%q", since.UTC().Format(time.RFC3339))
-	}
-	return "timelineItems(" + args + "){nodes{" + fragments + "}}"
+	return fmt.Sprintf("timelineItems(last:%d,itemTypes:[%s]){nodes{%s}}", timelineItemsLimit, itemTypes, fragments)
 }
 
 func buildBatchQuery(items []*item) (string, error) {
@@ -504,13 +526,12 @@ func buildBatchQuery(items []*item) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		since := it.n.GetLastReadAt().Time
 		fmt.Fprintf(&b, "i%d:repository(owner:%s,name:%s){", i, owner, repo)
 		switch it.subjectType {
 		case "PullRequest":
-			fmt.Fprintf(&b, "pullRequest(number:%d){%s %s}", it.number, pullRequestFields, timelineField(true, since))
+			fmt.Fprintf(&b, "pullRequest(number:%d){%s %s}", it.number, pullRequestFields, timelineField(true))
 		case "Issue":
-			fmt.Fprintf(&b, "issue(number:%d){%s %s}", it.number, threadFields, timelineField(false, since))
+			fmt.Fprintf(&b, "issue(number:%d){%s %s}", it.number, threadFields, timelineField(false))
 		case "Discussion":
 			fmt.Fprintf(&b, "discussion(number:%d){%s}", it.number, discussionFields)
 		}
@@ -524,6 +545,7 @@ type gqlResponse struct {
 	Data   map[string]json.RawMessage `json:"data"`
 	Errors []struct {
 		Message string `json:"message"`
+		Type    string `json:"type"`
 	} `json:"errors"`
 }
 
@@ -537,7 +559,7 @@ func (c *Client) graphQL(ctx context.Context, query string) (*gqlResponse, error
 		return nil, err
 	}
 	if r.Data == nil && len(r.Errors) > 0 {
-		return nil, &queryError{message: r.Errors[0].Message}
+		return nil, &queryError{message: r.Errors[0].Message, errType: r.Errors[0].Type}
 	}
 	return &r, nil
 }
@@ -610,7 +632,7 @@ func newComments(timeline []gqlTimelineItem, lastReadAt time.Time, me string) (b
 		if n.Author == nil || n.Author.Login == me {
 			continue
 		}
-		if !lastReadAt.IsZero() && !n.CreatedAt.After(lastReadAt) {
+		if !lastReadAt.IsZero() && !n.postedAt().After(lastReadAt) {
 			continue
 		}
 		if n.Author.Typename != "Bot" {
@@ -730,7 +752,7 @@ func (c *Client) act(ctx context.Context, items []*item) error {
 		case unsubLeft > 0 && evalCond(cfg.Unsubscribe.Conditions, m):
 			d.op = opUnsubscribe
 			unsubLeft--
-		case readLeft > 0 && evalCond(cfg.Read.Conditions, m):
+		case readLeft > 0 && m["unread"] == true && evalCond(cfg.Read.Conditions, m):
 			d.op = opRead
 			readLeft--
 		}
