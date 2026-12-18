@@ -162,9 +162,13 @@ func newTestClient(t *testing.T, cfg *profile.Profile, f *fakeGitHub) (*Client, 
 
 func collectFields(t *testing.T, c *Client) map[string]map[string]any {
 	t.Helper()
-	items, err := c.collect(context.Background())
+	items, err := c.items(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	r := c.newRun(context.Background())
+	for window := range slices.Chunk(items, graphQLBatchSize) {
+		r.enrich(window)
 	}
 	got := map[string]map[string]any{}
 	for _, it := range items {
@@ -429,5 +433,25 @@ func TestReadSkipsAlreadyRead(t *testing.T) {
 	}
 	if !slices.Equal(f.read, []string{"2"}) {
 		t.Errorf("read = %v, want [2]: an already read notification must not use up max", f.read)
+	}
+}
+
+func TestStopsFetchingWhenActionsAreUsedUp(t *testing.T) {
+	var ns []map[string]any
+	pulls := map[string]any{}
+	for i := 1; i <= 60; i++ {
+		ns = append(ns, notification(fmt.Sprint(i), "PullRequest", "review_requested", true, i, "pr"))
+		pulls[fmt.Sprintf("org/repo#%d", i)] = pull("alice", nil, nil)
+	}
+	f := &fakeGitHub{notifications: ns, pulls: pulls}
+	c, _, opened := newTestClient(t, &profile.Profile{Open: profile.Action{Max: 2, Conditions: []string{"*"}, ThenDone: true}}, f)
+	if err := c.Triage(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.graphqlCalls != 1 {
+		t.Errorf("graphql calls = %d, want 1: the rest is not needed once open reached max", f.graphqlCalls)
+	}
+	if len(*opened) != 2 || len(f.done) != 2 {
+		t.Errorf("opened %d, done %d, want 2 and 2", len(*opened), len(f.done))
 	}
 }
