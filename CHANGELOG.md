@@ -1,5 +1,8 @@
 # Changelog
 
+## [v0.13.1](https://github.com/hkobayash/gh-triage/compare/v0.13.0...v0.13.1) - 2026-12-21
+- fix: do not count bare approvals as new comments by @hkobayash in https://github.com/hkobayash/gh-triage/pull/6
+
 ## [v0.13.0](https://github.com/hkobayash/gh-triage/compare/v0.12.0...v0.13.0) - 2026-12-18
 - Silence gosec G703 on the config migration write by @hkobayash in https://github.com/hkobayash/gh-triage/pull/3
 - feat: open matches as they are found and stop fetching once every action is used up by @hkobayash in https://github.com/hkobayash/gh-triage/pull/5
