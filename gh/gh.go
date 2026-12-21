@@ -688,8 +688,8 @@ func applyThread(it *item, t *gqlThread, me string) {
 }
 
 // newComments reports whether a human other than me commented or reviewed after
-// lastReadAt, and lists everyone except me who did. Bots are listed but do not
-// count as new comments.
+// lastReadAt, and lists everyone except me who did. Bots and approvals with no
+// text and no inline comments are listed but do not count as new comments.
 func newComments(timeline []gqlTimelineItem, lastReadAt time.Time, me string) (bool, []string) {
 	found := false
 	commenters := []string{}
