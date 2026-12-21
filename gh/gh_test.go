@@ -468,3 +468,31 @@ func TestWindowsCountOnlyQueriedItems(t *testing.T) {
 		t.Errorf("queried items per window = %v, want [25 25 10]", sizes)
 	}
 }
+
+func TestNewCommentsIgnoresBareApprovals(t *testing.T) {
+	lr, _ := time.Parse(time.RFC3339, lastRead)
+	at := lr.Add(time.Hour)
+	alice := &gqlActor{Typename: "User", Login: "alice"}
+	review := func(state, body string, inline int) gqlTimelineItem {
+		it := gqlTimelineItem{Author: alice, CreatedAt: at, SubmittedAt: &at, State: state, Body: body}
+		it.Comments.TotalCount = inline
+		return it
+	}
+	tests := []struct {
+		name string
+		item gqlTimelineItem
+		want bool
+	}{
+		{"bare approval", review("APPROVED", " ", 0), false},
+		{"approval with text", review("APPROVED", "LGTM, one nit", 0), true},
+		{"approval with inline comments", review("APPROVED", "", 1), true},
+		{"comment-only review", review("COMMENTED", "", 1), true},
+		{"changes requested", review("CHANGES_REQUESTED", "", 0), true},
+	}
+	for _, tt := range tests {
+		found, who := newComments([]gqlTimelineItem{tt.item}, lr, "me")
+		if found != tt.want || len(who) != 1 {
+			t.Errorf("%s: newComments = %v %v, want %v [alice]", tt.name, found, who, tt.want)
+		}
+	}
+}
