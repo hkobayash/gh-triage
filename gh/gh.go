@@ -464,6 +464,18 @@ type gqlTimelineItem struct {
 	Author      *gqlActor  `json:"author"`
 	CreatedAt   time.Time  `json:"createdAt"`
 	SubmittedAt *time.Time `json:"submittedAt"`
+	State       string     `json:"state"`
+	Body        string     `json:"body"`
+	Comments    struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"comments"`
+}
+
+// bareApproval reports whether a review only approves, with no text and no
+// inline comments, so that another reviewer's approval is not taken for a
+// reply.
+func (t gqlTimelineItem) bareApproval() bool {
+	return t.State == "APPROVED" && strings.TrimSpace(t.Body) == "" && t.Comments.TotalCount == 0
 }
 
 // postedAt is when others could see the item: a review is posted when it is
@@ -562,7 +574,7 @@ func timelineField(isPullRequest bool) string {
 	fragments := "... on IssueComment{author{" + actorFields + "} createdAt}"
 	if isPullRequest {
 		itemTypes += ",PULL_REQUEST_REVIEW"
-		fragments += " ... on PullRequestReview{author{" + actorFields + "} createdAt submittedAt}"
+		fragments += " ... on PullRequestReview{author{" + actorFields + "} createdAt submittedAt state body comments{totalCount}}"
 	}
 	return fmt.Sprintf("timelineItems(last:%d,itemTypes:[%s]){nodes{%s}}", timelineItemsLimit, itemTypes, fragments)
 }
@@ -688,7 +700,7 @@ func newComments(timeline []gqlTimelineItem, lastReadAt time.Time, me string) (b
 		if !lastReadAt.IsZero() && !n.postedAt().After(lastReadAt) {
 			continue
 		}
-		if n.Author.Typename != "Bot" {
+		if n.Author.Typename != "Bot" && !n.bareApproval() {
 			found = true
 		}
 		if !slices.Contains(commenters, n.Author.Login) {

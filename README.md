@@ -153,7 +153,7 @@ gh-triage retrieves the following information for each notification, which can b
 | `author_is_me` | `bool` | Whether I created the PR | Whether I created the Issue | Whether I created the Discussion |
 | `my_review` | `string` | My latest `APPROVED` / `CHANGES_REQUESTED` / `DISMISSED` review, or else my latest review state (`COMMENTED`). Empty if I have not reviewed | N/A | N/A |
 | `review_decision` | `string` | `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or empty | N/A | N/A |
-| `new_comments_by_others` | `bool` | Whether someone other than me (not a bot) commented or reviewed after `last_read_at` (checks the last 10 comments and reviews) | Same as PR, comments only | N/A |
+| `new_comments_by_others` | `bool` | Whether someone other than me (not a bot) commented or reviewed after `last_read_at` (checks the last 10 comments and reviews; an approval with no text and no inline comments does not count) | Same as PR, comments only | N/A |
 | `new_commenters` | `[]string` | Who commented or reviewed after `last_read_at`, except me. Bots end with `[bot]` | Same as PR, comments only | N/A |
 
 `status_passed`, `checks_passed` and `passed` all reflect the combined state of commit statuses and check runs of the head commit (a commit without any status or check counts as passed).
