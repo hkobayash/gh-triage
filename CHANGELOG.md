@@ -1,5 +1,8 @@
 # Changelog
 
+## [v0.13.2](https://github.com/hkobayash/gh-triage/compare/v0.13.1...v0.13.2) - 2026-12-24
+- perf: fetch only the fields the conditions use by @hkobayash in https://github.com/hkobayash/gh-triage/pull/8
+
 ## [v0.13.1](https://github.com/hkobayash/gh-triage/compare/v0.13.0...v0.13.1) - 2026-12-21
 - fix: do not count bare approvals as new comments by @hkobayash in https://github.com/hkobayash/gh-triage/pull/6
 
