@@ -136,15 +136,24 @@ func (c *Client) Triage(ctx context.Context) error {
 // items lists every notification page before anything is changed on GitHub,
 // so that marking threads as done or read does not shift the pages being read.
 func (c *Client) items(ctx context.Context) ([]*item, error) {
+	var notifications []*github.Notification
+	eg, egCtx := errgroup.WithContext(ctx)
 	if c.me == "" {
-		u, _, err := c.client.Users.Get(ctx, "")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get authenticated user: %w", err)
-		}
-		c.me = u.GetLogin()
+		eg.Go(func() error {
+			u, _, err := c.client.Users.Get(egCtx, "")
+			if err != nil {
+				return fmt.Errorf("failed to get authenticated user: %w", err)
+			}
+			c.me = u.GetLogin()
+			return nil
+		})
 	}
-	notifications, err := c.listNotifications(ctx)
-	if err != nil {
+	eg.Go(func() error {
+		var err error
+		notifications, err = c.listNotifications(egCtx)
+		return err
+	})
+	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
 	items := make([]*item, 0, len(notifications))
@@ -156,47 +165,31 @@ func (c *Client) items(ctx context.Context) ([]*item, error) {
 	return items, nil
 }
 
-// listNotifications fetches the first page to learn how many there are, then
-// the others at the same time. Pages past the last one known then, or all of
-// them when GitHub does not tell the last page, are followed one by one.
+// listNotifications fetches the first page, then the pages up to the last one
+// it tells about at the same time, and so on while GitHub reports more pages.
 func (c *Client) listNotifications(ctx context.Context) ([]*github.Notification, error) {
-	all, resp, err := c.listPage(ctx, 1)
-	if err != nil {
-		return nil, err
-	}
-	next := resp.NextPage
-	if last := resp.LastPage; last > 1 {
-		pages := make([][]*github.Notification, last-1)
+	var all []*github.Notification
+	for from, to := 1, 1; from != 0; {
+		pages := make([][]*github.Notification, to-from+1)
+		resps := make([]*github.Response, len(pages))
 		eg, egCtx := errgroup.WithContext(ctx)
 		eg.SetLimit(listConcurrency)
 		for i := range pages {
 			eg.Go(func() error {
-				ns, resp, err := c.listPage(egCtx, i+2)
-				if err != nil {
-					return err
-				}
-				pages[i] = ns
-				if i == len(pages)-1 {
-					next = resp.NextPage
-				}
-				return nil
+				var err error
+				pages[i], resps[i], err = c.listPage(egCtx, from+i)
+				return err
 			})
 		}
 		if err := eg.Wait(); err != nil {
 			return nil, err
 		}
 		all = slices.Concat(all, slices.Concat(pages...))
-	}
-	for next != 0 {
-		ns, resp, err := c.listPage(ctx, next)
-		if err != nil {
-			return nil, err
-		}
-		if len(ns) == 0 {
+		if len(pages[len(pages)-1]) == 0 {
 			break
 		}
-		all = append(all, ns...)
-		next = resp.NextPage
+		tail := resps[len(resps)-1]
+		from, to = tail.NextPage, max(tail.NextPage, tail.LastPage)
 	}
 	// A notification that arrives while listing can shift one onto the next page.
 	return lo.UniqBy(all, func(n *github.Notification) string { return n.GetID() }), nil
@@ -944,6 +937,9 @@ func (c *Client) apply(ctx context.Context, it *item, op operation) error {
 	}
 	return nil
 }
+
+// printedFields are the condition fields printItem reads.
+var printedFields = []string{"html_url", "number", "state", "draft", "merged", "passed", "in_progress", "failed"}
 
 func (c *Client) printItem(it *item) error {
 	m := it.m

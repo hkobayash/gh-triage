@@ -228,7 +228,7 @@ func TestFields(t *testing.T) {
 		},
 	}
 	c, _, _ := newTestClient(t, &profile.Profile{IncludeRead: true, List: profile.Action{Max: 10, Conditions: []string{"*"}}}, f)
-	c.fields = fieldSet{all: true}
+	c.fields = fieldSet{wholeEnv: true}
 	got := collectFields(t, c)
 
 	tests := []struct {
@@ -562,13 +562,7 @@ func TestFetchesOnlyUsedFields(t *testing.T) {
 				pulls:         map[string]any{"org/repo#1": pull("alice", nil, nil)},
 			}
 			c, _, _ := newTestClient(t, &tt.cfg, f)
-			items, err := c.items(context.Background())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := c.enrich(context.Background(), items, true); err != nil {
-				t.Fatal(err)
-			}
+			collectFields(t, c)
 			for _, field := range optional {
 				if got, want := strings.Contains(f.graphqlQuery, field), slices.Contains(tt.want, field); got != want {
 					t.Errorf("query has %s = %v, want %v", field, got, want)
@@ -578,24 +572,37 @@ func TestFetchesOnlyUsedFields(t *testing.T) {
 	}
 }
 
-// TestEveryFetchedFieldIsSelectable guards against adding a condition field
-// that is filled in from the query but never fetched for the conditions using it.
-func TestEveryFetchedFieldIsSelectable(t *testing.T) {
-	alwaysSet := []string{
-		"me", "title", "owner", "repo", "reason", "unread", "updated_at", "last_read_at", "number", "html_url",
-		"is_issue", "is_pull_request", "is_discussion", "is_release", "is_check_suite", "workflow", "branch", "conclusion",
-		"state", "open", "closed", "author", "author_is_me", "draft", "merged", "answered",
+// TestSelectionsMatchAppliedFields guards against filling in a condition field
+// from the response, for a type of notification, without fetching it.
+func TestSelectionsMatchAppliedFields(t *testing.T) {
+	tests := []struct {
+		subjectType string
+		selections  []selection
+	}{
+		{"PullRequest", pullRequestSelections},
+		{"Issue", issueSelections},
+		{"Discussion", discussionSelections},
 	}
-	selectable := map[string]bool{}
-	for _, sel := range slices.Concat(pullRequestSelections, issueSelections, discussionSelections) {
-		for _, name := range sel.fields {
-			selectable[name] = true
-		}
-	}
-	it := newItem(&github.Notification{Subject: &github.NotificationSubject{Type: github.Ptr("CheckSuite")}}, "me")
-	for name := range it.m {
-		if !selectable[name] && !slices.Contains(alwaysSet, name) {
-			t.Errorf("field %s is in no selection", name)
-		}
+	for _, tt := range tests {
+		t.Run(tt.subjectType, func(t *testing.T) {
+			f := &fakeGitHub{pulls: map[string]any{"org/repo#1": pull("alice", nil, nil)}}
+			c, _, _ := newTestClient(t, &profile.Profile{}, f)
+			it := &item{n: &github.Notification{}, m: map[string]any{}, subjectType: tt.subjectType, owner: "org", repo: "repo", number: 1}
+			if err := c.enrichBatch(context.Background(), []*item{it}); err != nil {
+				t.Fatal(err)
+			}
+			var applied, selected []string
+			for name := range it.m {
+				applied = append(applied, name)
+			}
+			for _, sel := range tt.selections {
+				selected = append(selected, sel.fields...)
+			}
+			slices.Sort(applied)
+			slices.Sort(selected)
+			if !slices.Equal(applied, selected) {
+				t.Errorf("applied fields = %v\nselected fields = %v", applied, selected)
+			}
+		})
 	}
 }
