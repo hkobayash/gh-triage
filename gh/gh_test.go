@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,8 @@ type fakeGitHub struct {
 	userCalls     int
 	graphqlCalls  int
 	graphqlStatus int
+	graphqlQuery  string // the last query
+	noLastPage    bool   // leave rel="last" out of the Link header
 	done          []string
 	read          []string
 }
@@ -46,11 +49,18 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		f.mu.Lock()
 		f.listQueries = append(f.listQueries, r.URL.Query())
 		f.mu.Unlock()
-		if r.URL.Query().Get("page") != "1" {
-			_, _ = w.Write([]byte("[]"))
-			return
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		perPage, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+		last := max(1, (len(f.notifications)+perPage-1)/perPage)
+		if page < last {
+			link := fmt.Sprintf(`<http://%s/notifications?page=%d>; rel="next"`, r.Host, page+1)
+			if !f.noLastPage {
+				link += fmt.Sprintf(`, <http://%s/notifications?page=%d>; rel="last"`, r.Host, last)
+			}
+			w.Header().Set("Link", link)
 		}
-		_ = json.NewEncoder(w).Encode(f.notifications)
+		start := min((page-1)*perPage, len(f.notifications))
+		_ = json.NewEncoder(w).Encode(f.notifications[start:min(start+perPage, len(f.notifications))])
 	})
 	mux.HandleFunc("DELETE /notifications/threads/{id}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -77,6 +87,9 @@ func (f *fakeGitHub) handler(t *testing.T) http.Handler {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("decode graphql body: %v", err)
 		}
+		f.mu.Lock()
+		f.graphqlQuery = body.Query
+		f.mu.Unlock()
 		data := map[string]any{}
 		for i := 0; ; i++ {
 			alias := fmt.Sprintf("i%d:repository(owner:", i)
@@ -215,6 +228,7 @@ func TestFields(t *testing.T) {
 		},
 	}
 	c, _, _ := newTestClient(t, &profile.Profile{IncludeRead: true, List: profile.Action{Max: 10, Conditions: []string{"*"}}}, f)
+	c.fields = fieldSet{wholeEnv: true}
 	got := collectFields(t, c)
 
 	tests := []struct {
@@ -494,5 +508,101 @@ func TestNewCommentsIgnoresBareApprovals(t *testing.T) {
 		if found != tt.want || len(who) != 1 {
 			t.Errorf("%s: newComments = %v %v, want %v [alice]", tt.name, found, who, tt.want)
 		}
+	}
+}
+
+func TestListsEveryPageInOrder(t *testing.T) {
+	var ns []map[string]any
+	var want []string
+	for i := 1; i <= 230; i++ {
+		ns = append(ns, notification(fmt.Sprint(i), "CheckSuite", "ci_activity", true, 0, "CI workflow run failed for main branch"))
+		want = append(want, fmt.Sprint(i))
+	}
+	for _, noLastPage := range []bool{false, true} {
+		f := &fakeGitHub{notifications: ns, noLastPage: noLastPage}
+		c, _, _ := newTestClient(t, &profile.Profile{}, f)
+		all, err := c.listNotifications(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, n := range all {
+			got = append(got, n.GetID())
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("noLastPage=%v: got %d notifications %v, want 1..230 in order", noLastPage, len(got), got)
+		}
+		if len(f.listQueries) != 5 {
+			t.Errorf("noLastPage=%v: %d list calls, want 5", noLastPage, len(f.listQueries))
+		}
+	}
+}
+
+func TestFetchesOnlyUsedFields(t *testing.T) {
+	optional := []string{"labels(", "assignees(", "mergeable", "mergeStateStatus", "reviewDecision", "reviewRequests(", "reviews(", "latestOpinionatedReviews(", "viewerLatestReview", "statusCheckRollup", "timelineItems("}
+	action := func(conds ...string) profile.Action { return profile.Action{Max: 10, Conditions: conds} }
+	tests := []struct {
+		name string
+		cfg  profile.Profile
+		want []string
+	}{
+		{"always fetched fields only", profile.Profile{Done: action("closed || merged || author_is_me")}, nil},
+		{"list shows the check status", profile.Profile{List: action("*")}, []string{"statusCheckRollup"}},
+		{"my_review", profile.Profile{Done: action("closed && my_review == ''")}, []string{"latestOpinionatedReviews(", "viewerLatestReview"}},
+		{"name inside a builtin", profile.Profile{Open: action("any(labels, # == 'x') && me in reviewers")}, []string{"labels(", "reviewRequests("}},
+		{"new comments", profile.Profile{Read: action("!new_comments_by_others")}, []string{"timelineItems("}},
+		{"action without max", profile.Profile{Done: action("closed"), Open: profile.Action{Conditions: []string{"mergeable"}}}, nil},
+		{"invalid condition", profile.Profile{Done: action("closed &&")}, optional},
+		{"whole environment", profile.Profile{Done: action("$env['mergeable']")}, optional},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := &fakeGitHub{
+				notifications: []map[string]any{notification("1", "PullRequest", "review_requested", true, 1, "pr")},
+				pulls:         map[string]any{"org/repo#1": pull("alice", nil, nil)},
+			}
+			c, _, _ := newTestClient(t, &tt.cfg, f)
+			collectFields(t, c)
+			for _, field := range optional {
+				if got, want := strings.Contains(f.graphqlQuery, field), slices.Contains(tt.want, field); got != want {
+					t.Errorf("query has %s = %v, want %v", field, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestSelectionsMatchAppliedFields guards against filling in a condition field
+// from the response, for a type of notification, without fetching it.
+func TestSelectionsMatchAppliedFields(t *testing.T) {
+	tests := []struct {
+		subjectType string
+		selections  []selection
+	}{
+		{"PullRequest", pullRequestSelections},
+		{"Issue", issueSelections},
+		{"Discussion", discussionSelections},
+	}
+	for _, tt := range tests {
+		t.Run(tt.subjectType, func(t *testing.T) {
+			f := &fakeGitHub{pulls: map[string]any{"org/repo#1": pull("alice", nil, nil)}}
+			c, _, _ := newTestClient(t, &profile.Profile{}, f)
+			it := &item{n: &github.Notification{}, m: map[string]any{}, subjectType: tt.subjectType, owner: "org", repo: "repo", number: 1}
+			if err := c.enrichBatch(context.Background(), []*item{it}); err != nil {
+				t.Fatal(err)
+			}
+			var applied, selected []string
+			for name := range it.m {
+				applied = append(applied, name)
+			}
+			for _, sel := range tt.selections {
+				selected = append(selected, sel.fields...)
+			}
+			slices.Sort(applied)
+			slices.Sort(selected)
+			if !slices.Equal(applied, selected) {
+				t.Errorf("applied fields = %v\nselected fields = %v", applied, selected)
+			}
+		})
 	}
 }

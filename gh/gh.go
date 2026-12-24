@@ -34,6 +34,7 @@ const (
 	graphQLBatchSize     = 25
 	timelineItemsLimit   = 10
 	apiConcurrency       = 8
+	listConcurrency      = 5
 )
 
 type Client struct {
@@ -44,6 +45,7 @@ type Client struct {
 	verbose    bool
 	openURL    func(string) error
 	me         string
+	fields     fieldSet
 }
 
 var (
@@ -96,6 +98,7 @@ func newClient(cfg *profile.Profile, client *github.Client, graphQLURL string, w
 		w:          w,
 		verbose:    verbose,
 		openURL:    browser.OpenURL,
+		fields:     usedFields(cfg),
 	}
 }
 
@@ -133,15 +136,24 @@ func (c *Client) Triage(ctx context.Context) error {
 // items lists every notification page before anything is changed on GitHub,
 // so that marking threads as done or read does not shift the pages being read.
 func (c *Client) items(ctx context.Context) ([]*item, error) {
+	var notifications []*github.Notification
+	eg, egCtx := errgroup.WithContext(ctx)
 	if c.me == "" {
-		u, _, err := c.client.Users.Get(ctx, "")
-		if err != nil {
-			return nil, fmt.Errorf("failed to get authenticated user: %w", err)
-		}
-		c.me = u.GetLogin()
+		eg.Go(func() error {
+			u, _, err := c.client.Users.Get(egCtx, "")
+			if err != nil {
+				return fmt.Errorf("failed to get authenticated user: %w", err)
+			}
+			c.me = u.GetLogin()
+			return nil
+		})
 	}
-	notifications, err := c.listNotifications(ctx)
-	if err != nil {
+	eg.Go(func() error {
+		var err error
+		notifications, err = c.listNotifications(egCtx)
+		return err
+	})
+	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
 	items := make([]*item, 0, len(notifications))
@@ -153,31 +165,54 @@ func (c *Client) items(ctx context.Context) ([]*item, error) {
 	return items, nil
 }
 
+// listNotifications fetches the first page, then the pages up to the last one
+// it tells about at the same time, and so on while GitHub reports more pages.
 func (c *Client) listNotifications(ctx context.Context) ([]*github.Notification, error) {
 	var all []*github.Notification
-	for page := 1; ; page++ {
-		q := url.Values{}
-		q.Set("per_page", strconv.Itoa(notificationsPerPage))
-		q.Set("page", strconv.Itoa(page))
-		if c.config.IncludeRead {
-			q.Set("all", "true")
-			q.Set("is_done", "false")
+	for from, to := 1, 1; from != 0; {
+		pages := make([][]*github.Notification, to-from+1)
+		resps := make([]*github.Response, len(pages))
+		eg, egCtx := errgroup.WithContext(ctx)
+		eg.SetLimit(listConcurrency)
+		for i := range pages {
+			eg.Go(func() error {
+				var err error
+				pages[i], resps[i], err = c.listPage(egCtx, from+i)
+				return err
+			})
 		}
-		req, err := c.client.NewRequest(http.MethodGet, "notifications?"+q.Encode(), nil)
-		if err != nil {
+		if err := eg.Wait(); err != nil {
 			return nil, err
 		}
-		var ns []*github.Notification
-		resp, err := c.client.Do(ctx, req, &ns)
-		if err != nil {
-			return nil, fmt.Errorf("failed to list notifications: %w", err)
-		}
-		all = append(all, ns...)
-		if len(ns) == 0 || resp.NextPage == 0 {
+		all = slices.Concat(all, slices.Concat(pages...))
+		if len(pages[len(pages)-1]) == 0 {
 			break
 		}
+		tail := resps[len(resps)-1]
+		from, to = tail.NextPage, max(tail.NextPage, tail.LastPage)
 	}
-	return all, nil
+	// A notification that arrives while listing can shift one onto the next page.
+	return lo.UniqBy(all, func(n *github.Notification) string { return n.GetID() }), nil
+}
+
+func (c *Client) listPage(ctx context.Context, page int) ([]*github.Notification, *github.Response, error) {
+	q := url.Values{}
+	q.Set("per_page", strconv.Itoa(notificationsPerPage))
+	q.Set("page", strconv.Itoa(page))
+	if c.config.IncludeRead {
+		q.Set("all", "true")
+		q.Set("is_done", "false")
+	}
+	req, err := c.client.NewRequest(http.MethodGet, "notifications?"+q.Encode(), nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ns []*github.Notification
+	resp, err := c.client.Do(ctx, req, &ns)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to list notifications: %w", err)
+	}
+	return ns, resp, nil
 }
 
 func newItem(n *github.Notification, me string) *item {
@@ -550,36 +585,26 @@ type gqlPullRequest struct {
 	} `json:"commits"`
 }
 
-const actorFields = `__typename login`
-
-const commonFields = `url closed author{` + actorFields + `} labels(first:50){nodes{name}}`
-
-const threadFields = commonFields + ` assignees(first:20){nodes{login}}`
-
-// A team has no login, so its name is read into the same field.
-const pullRequestFields = threadFields + ` isDraft merged mergeable mergeStateStatus reviewDecision
-reviewRequests(first:30){nodes{requestedReviewer{__typename ... on User{login} ... on Bot{login} ... on Mannequin{login} ... on Team{login:name}}}}
-reviews(first:50){nodes{state}}
-latestOpinionatedReviews(first:50){nodes{state author{` + actorFields + `}}}
-viewerLatestReview{state}
-commits(last:1){nodes{commit{statusCheckRollup{state}}}}`
-
-const discussionFields = commonFields + ` isAnswered`
-
-// timelineField fetches the latest comments and reviews. They are compared with
+// timelineSelection fetches the latest comments and reviews. They are compared with
 // last_read_at locally rather than with the since argument, so that a review
 // started before last_read_at and submitted after it is not dropped.
-func timelineField(isPullRequest bool) string {
+func timelineSelection(isPullRequest bool) selection {
 	itemTypes := "ISSUE_COMMENT"
 	fragments := "... on IssueComment{author{" + actorFields + "} createdAt}"
 	if isPullRequest {
 		itemTypes += ",PULL_REQUEST_REVIEW"
 		fragments += " ... on PullRequestReview{author{" + actorFields + "} createdAt submittedAt state body comments{totalCount}}"
 	}
-	return fmt.Sprintf("timelineItems(last:%d,itemTypes:[%s]){nodes{%s}}", timelineItemsLimit, itemTypes, fragments)
+	return selection{
+		query:  fmt.Sprintf("timelineItems(last:%d,itemTypes:[%s]){nodes{%s}}", timelineItemsLimit, itemTypes, fragments),
+		fields: []string{"new_comments_by_others", "new_commenters"},
+	}
 }
 
-func buildBatchQuery(items []*item) (string, error) {
+func buildBatchQuery(items []*item, fields fieldSet) (string, error) {
+	pullRequestFields := fields.selectFields(pullRequestSelections)
+	issueFields := fields.selectFields(issueSelections)
+	discussionFields := fields.selectFields(discussionSelections)
 	var b strings.Builder
 	b.WriteString("query{")
 	for i, it := range items {
@@ -594,9 +619,9 @@ func buildBatchQuery(items []*item) (string, error) {
 		fmt.Fprintf(&b, "i%d:repository(owner:%s,name:%s){", i, owner, repo)
 		switch it.subjectType {
 		case "PullRequest":
-			fmt.Fprintf(&b, "pullRequest(number:%d){%s %s}", it.number, pullRequestFields, timelineField(true))
+			fmt.Fprintf(&b, "pullRequest(number:%d){%s}", it.number, pullRequestFields)
 		case "Issue":
-			fmt.Fprintf(&b, "issue(number:%d){%s %s}", it.number, threadFields, timelineField(false))
+			fmt.Fprintf(&b, "issue(number:%d){%s}", it.number, issueFields)
 		case "Discussion":
 			fmt.Fprintf(&b, "discussion(number:%d){%s}", it.number, discussionFields)
 		}
@@ -630,7 +655,7 @@ func (c *Client) graphQL(ctx context.Context, query string) (*gqlResponse, error
 }
 
 func (c *Client) enrichBatch(ctx context.Context, items []*item) error {
-	query, err := buildBatchQuery(items)
+	query, err := buildBatchQuery(items, c.fields)
 	if err != nil {
 		return err
 	}
@@ -912,6 +937,9 @@ func (c *Client) apply(ctx context.Context, it *item, op operation) error {
 	}
 	return nil
 }
+
+// printedFields are the condition fields printItem reads.
+var printedFields = []string{"html_url", "number", "state", "draft", "merged", "passed", "in_progress", "failed"}
 
 func (c *Client) printItem(it *item) error {
 	m := it.m
