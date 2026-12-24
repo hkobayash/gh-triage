@@ -109,6 +109,8 @@ The profile also accepts the following top-level option:
 
 - `include_read` (default `false`): Also process notifications that are already read but not done. When `false`, only unread notifications are processed. With `include_read: true`, a read notification that matches `open` is opened again on every run until it is done; add `unread` to the `open` conditions to open only new activity. `read` skips notifications that are already read.
 
+Only the fields used in the conditions (and the check status shown by `list`) are fetched. `mergeable`, `mergeable_state` and `review_decision` are slow for GitHub to compute, so leaving them out makes a run faster.
+
 Notifications are listed once per run, then processed 25 at a time in notification order (most recently updated first): their pull requests, issues and discussions are fetched with one GraphQL query, matching items are opened in the browser right away, and the rest of the actions are sent in the background. The `max` limits are applied in that order, so the same notifications are chosen on every run. Once every action has reached its `max` (or has no conditions), the remaining notifications are not fetched; a catch-all `list` with a large `max` keeps every notification in scope.
 
 ## Available Fields
